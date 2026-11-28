@@ -480,6 +480,124 @@ describe('Multi-Academy, Multi-Role & Complete Workflow Verification', () => {
       assert.match(res.body.error, /Row 1: Branch ID 888888 does not exist/i);
     });
 
+    it('detects duplicate students with row numbers and existing IDs while importing new students', async () => {
+      const uniqueTag = Date.now();
+      // 1. First import: create two new students
+      const firstRes = await req('POST', '/api/academy/students/import', {
+        token: a1AdminToken,
+        academyId: 1,
+        body: {
+          students: [
+            {
+              first_name: `DupCheckOne_${uniqueTag}`,
+              last_name: 'Patel',
+              email: `dup1_${uniqueTag}@test.iss`,
+              phone: '9111111101',
+              gender: 'male',
+              dob: '2011-03-10'
+            },
+            {
+              first_name: `DupCheckTwo_${uniqueTag}`,
+              last_name: 'Shah',
+              phone: '9111111102',
+              gender: 'female',
+              dob: '2012-07-22'
+            }
+          ]
+        }
+      });
+      assert.strictEqual(firstRes.status, 201);
+      assert.strictEqual(firstRes.body.importedCount, 2);
+      const firstId = firstRes.body.imported[0].id;
+      const secondId = firstRes.body.imported[1].id;
+
+      // 2. Second import: Row 1 = duplicate by email, Row 2 = new valid student,
+      //    Row 3 = duplicate by name+phone, Row 4 = invalid (missing last name),
+      //    Row 5 = duplicate of Row 2 within the same file
+      const secondRes = await req('POST', '/api/academy/students/import', {
+        token: a1AdminToken,
+        academyId: 1,
+        body: {
+          students: [
+            {
+              first_name: `DupCheckOne_${uniqueTag}`,
+              last_name: 'Patel',
+              email: `dup1_${uniqueTag}@test.iss`,
+              phone: '9111111101',
+              gender: 'male',
+              dob: '2011-03-10'
+            },
+            {
+              first_name: `BrandNew_${uniqueTag}`,
+              last_name: 'Verma',
+              email: `new_${uniqueTag}@test.iss`,
+              phone: '9111111103',
+              gender: 'male',
+              dob: '2013-01-15'
+            },
+            {
+              first_name: `DupCheckTwo_${uniqueTag}`,
+              last_name: 'Shah',
+              phone: '9111111102',
+              gender: 'female',
+              dob: '2012-07-22'
+            },
+            {
+              first_name: 'OnlyFirst',
+              last_name: ''
+            },
+            {
+              first_name: `BrandNew_${uniqueTag}`,
+              last_name: 'Verma',
+              email: `new_${uniqueTag}@test.iss`,
+              phone: '9111111103',
+              gender: 'male',
+              dob: '2013-01-15'
+            }
+          ]
+        }
+      });
+
+      assert.strictEqual(secondRes.status, 201);
+      assert.strictEqual(secondRes.body.totalRows, 5);
+      assert.strictEqual(secondRes.body.importedCount, 1);
+      assert.strictEqual(secondRes.body.duplicateCount, 3);
+      assert.strictEqual(secondRes.body.errorCount, 1);
+
+      const newStudentId = secondRes.body.imported[0].id;
+      assert.strictEqual(secondRes.body.duplicates[0].row, 1);
+      assert.strictEqual(secondRes.body.duplicates[0].existingId, firstId);
+      assert.strictEqual(secondRes.body.duplicates[1].row, 3);
+      assert.strictEqual(secondRes.body.duplicates[1].existingId, secondId);
+      assert.strictEqual(secondRes.body.duplicates[2].row, 5);
+      assert.strictEqual(secondRes.body.duplicates[2].existingId, newStudentId);
+      assert.strictEqual(secondRes.body.errors[0].row, 4);
+
+      // 3. All-duplicate import returns 409 with full duplicate report
+      const allDupRes = await req('POST', '/api/academy/students/import', {
+        token: a1AdminToken,
+        academyId: 1,
+        body: {
+          students: [
+            {
+              first_name: `DupCheckOne_${uniqueTag}`,
+              last_name: 'Patel',
+              email: `dup1_${uniqueTag}@test.iss`,
+              phone: '9111111101',
+              gender: 'male'
+            }
+          ]
+        }
+      });
+      assert.strictEqual(allDupRes.status, 409);
+      assert.strictEqual(allDupRes.body.success, false);
+      assert.strictEqual(allDupRes.body.totalRows, 1);
+      assert.strictEqual(allDupRes.body.importedCount, 0);
+      assert.strictEqual(allDupRes.body.duplicateCount, 1);
+      assert.strictEqual(allDupRes.body.duplicates[0].row, 1);
+      assert.strictEqual(allDupRes.body.duplicates[0].existingId, firstId);
+    });
+
     it('exports student roster in CSV format', async () => {
       const res = await req('GET', '/api/academy/students/export?format=csv', {
         token: a1AdminToken,
