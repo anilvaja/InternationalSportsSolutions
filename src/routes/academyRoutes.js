@@ -1817,19 +1817,96 @@ academyRouter.post('/students/import', requirePermission(['import_students', 'ma
     QuotaService.assertCanCreate(req.academy.id, 'students', students.length);
 
     const imported = [];
+    const duplicates = [];
     const errors = [];
+
+    const normalizePhone = (val) => (val ? String(val).trim().replace(/[\s\-()]+/g, '') : '');
+
+    // Pre-load existing students for duplicate detection before inserting
+    const existingStudents = db.prepare(
+      'SELECT id, student_code, first_name, last_name, email, phone, date_of_birth FROM students'
+    ).all();
+
+    const emailMap = new Map();
+    const codeMap = new Map();
+    const nameMap = new Map();
+
+    const indexStudent = (stu) => {
+      if (stu.email) {
+        emailMap.set(String(stu.email).trim().toLowerCase(), stu);
+      }
+      if (stu.student_code) {
+        codeMap.set(String(stu.student_code).trim().toLowerCase(), stu);
+      }
+      const nKey = `${String(stu.first_name).trim().toLowerCase()}|${String(stu.last_name).trim().toLowerCase()}`;
+      if (!nameMap.has(nKey)) nameMap.set(nKey, []);
+      nameMap.get(nKey).push(stu);
+    };
+
+    for (const es of existingStudents) {
+      indexStudent(es);
+    }
+
+    const findDuplicateStudent = ({ studentCode, firstName, lastName, email, phone, dob }) => {
+      if (studentCode) {
+        const match = codeMap.get(studentCode.trim().toLowerCase());
+        if (match) {
+          return {
+            student: match,
+            reason: `Duplicate student code '${studentCode}' (existing Student ID #${match.id})`,
+          };
+        }
+      }
+      if (email) {
+        const match = emailMap.get(email.toLowerCase());
+        if (match) {
+          return {
+            student: match,
+            reason: `Duplicate email '${email}' (existing Student ID #${match.id}: ${match.first_name} ${match.last_name})`,
+          };
+        }
+      }
+      const nKey = `${firstName.toLowerCase()}|${lastName.toLowerCase()}`;
+      const nameMatches = nameMap.get(nKey);
+      if (nameMatches && nameMatches.length > 0) {
+        const normPhone = normalizePhone(phone);
+        for (const match of nameMatches) {
+          const matchPhone = normalizePhone(match.phone);
+          if (normPhone && matchPhone && normPhone === matchPhone) {
+            return {
+              student: match,
+              reason: `Duplicate student '${firstName} ${lastName}' with phone '${phone}' (existing Student ID #${match.id})`,
+            };
+          }
+          if (dob && match.date_of_birth && dob === match.date_of_birth) {
+            return {
+              student: match,
+              reason: `Duplicate student '${firstName} ${lastName}' with DOB '${dob}' (existing Student ID #${match.id})`,
+            };
+          }
+          if (!normPhone && !email) {
+            return {
+              student: match,
+              reason: `Duplicate student name '${firstName} ${lastName}' (existing Student ID #${match.id})`,
+            };
+          }
+        }
+      }
+      return null;
+    };
 
     const tx = db.transaction(() => {
       for (let i = 0; i < students.length; i++) {
+        const rowNum = i + 1;
         const item = students[i];
         if (!item.first_name || !item.last_name || !String(item.first_name).trim() || !String(item.last_name).trim()) {
-          errors.push({ row: i + 1, error: 'First name and last name required' });
+          errors.push({ row: rowNum, error: 'First name and last name required' });
           continue;
         }
 
         // Cross-academy check on individual record
         if (item.academy_id && Number(item.academy_id) !== req.academy.id) {
-          errors.push({ row: i + 1, error: 'Cross-academy ID rejected' });
+          errors.push({ row: rowNum, error: 'Cross-academy ID rejected' });
           continue;
         }
 
@@ -1841,7 +1918,7 @@ academyRouter.post('/students/import', requirePermission(['import_students', 'ma
             if (br) {
               branchId = br.id;
             } else {
-              errors.push({ row: i + 1, error: `Branch ID ${item.branch_id} does not exist in this academy` });
+              errors.push({ row: rowNum, error: `Branch ID ${item.branch_id} does not exist in this academy` });
               continue;
             }
           }
@@ -1852,7 +1929,7 @@ academyRouter.post('/students/import', requirePermission(['import_students', 'ma
           if (br) {
             branchId = br.id;
           } else {
-            errors.push({ row: i + 1, error: `Branch '${bName}' does not exist in this academy` });
+            errors.push({ row: rowNum, error: `Branch '${bName}' does not exist in this academy` });
             continue;
           }
         }
@@ -1866,11 +1943,11 @@ academyRouter.post('/students/import', requirePermission(['import_students', 'ma
               batchId = bt.id;
               if (!branchId && bt.branch_id) branchId = bt.branch_id;
               if (branchId && bt.branch_id && branchId !== bt.branch_id) {
-                errors.push({ row: i + 1, error: 'Batch does not belong to the selected branch' });
+                errors.push({ row: rowNum, error: 'Batch does not belong to the selected branch' });
                 continue;
               }
             } else {
-              errors.push({ row: i + 1, error: `Batch ID ${item.batch_id} does not exist in this academy` });
+              errors.push({ row: rowNum, error: `Batch ID ${item.batch_id} does not exist in this academy` });
               continue;
             }
           }
@@ -1882,26 +1959,54 @@ academyRouter.post('/students/import', requirePermission(['import_students', 'ma
             batchId = bt.id;
             if (!branchId && bt.branch_id) branchId = bt.branch_id;
             if (branchId && bt.branch_id && branchId !== bt.branch_id) {
-              errors.push({ row: i + 1, error: 'Batch does not belong to the selected branch' });
+              errors.push({ row: rowNum, error: 'Batch does not belong to the selected branch' });
               continue;
             }
           } else {
-            errors.push({ row: i + 1, error: `Batch '${btName}' does not exist in this academy` });
+            errors.push({ row: rowNum, error: `Batch '${btName}' does not exist in this academy` });
             continue;
           }
         }
 
-        const studentCode = item.student_code || `STU-IMP-${Date.now()}-${i}-${Math.floor(1000 + Math.random() * 9000)}`;
         let dob = null;
         const rawDob = item.date_of_birth || item.dob;
         if (rawDob && String(rawDob).trim()) {
           try {
             dob = DateUtils.parseAndNormalizeDate(rawDob, { fieldName: 'date_of_birth', allowIso: true });
           } catch (err) {
-            errors.push({ row: i + 1, error: `Invalid date of birth: ${err.message}` });
+            errors.push({ row: rowNum, error: `Invalid date of birth: ${err.message}` });
             continue;
           }
         }
+
+        const firstName = String(item.first_name).trim();
+        const lastName = String(item.last_name).trim();
+        const cleanEmail = item.email ? String(item.email).trim() : null;
+        const cleanPhone = item.phone ? String(item.phone).trim() : null;
+        const providedCode = item.student_code ? String(item.student_code).trim() : null;
+
+        // Check for duplicates against existing students and earlier rows in this import
+        const dup = findDuplicateStudent({
+          studentCode: providedCode,
+          firstName,
+          lastName,
+          email: cleanEmail,
+          phone: cleanPhone,
+          dob,
+        });
+
+        if (dup) {
+          duplicates.push({
+            row: rowNum,
+            name: `${firstName} ${lastName}`,
+            reason: dup.reason,
+            existingId: dup.student.id,
+            existingCode: dup.student.student_code,
+          });
+          continue;
+        }
+
+        const studentCode = providedCode || `STU-IMP-${Date.now()}-${i}-${Math.floor(1000 + Math.random() * 9000)}`;
         const gender = (item.gender && ['male', 'female', 'other'].includes(String(item.gender).toLowerCase().trim()))
           ? String(item.gender).toLowerCase().trim()
           : (String(item.gender || '').toLowerCase().startsWith('m') ? 'male' : (String(item.gender || '').toLowerCase().startsWith('f') ? 'female' : 'other'));
@@ -1919,10 +2024,10 @@ academyRouter.post('/students/import', requirePermission(['import_students', 'ma
 
         const res = ins.run(
           studentCode,
-          item.first_name.trim(),
-          item.last_name.trim(),
-          item.email ? String(item.email).trim() : null,
-          item.phone ? String(item.phone).trim() : null,
+          firstName,
+          lastName,
+          cleanEmail,
+          cleanPhone,
           dob,
           gender,
           guardianName,
@@ -1934,7 +2039,7 @@ academyRouter.post('/students/import', requirePermission(['import_students', 'ma
           item.blood_group || null
         );
 
-        const newId = res.lastInsertRowid;
+        const newId = Number(res.lastInsertRowid);
 
         if (batchId) {
           try {
@@ -1946,25 +2051,66 @@ academyRouter.post('/students/import', requirePermission(['import_students', 'ma
           } catch (e) { }
         }
 
-        imported.push({ id: newId, student_code: studentCode, name: `${item.first_name} ${item.last_name}` });
+        // Index newly inserted student so duplicates within the same file are also caught
+        indexStudent({
+          id: newId,
+          student_code: studentCode,
+          first_name: firstName,
+          last_name: lastName,
+          email: cleanEmail,
+          phone: cleanPhone,
+          date_of_birth: dob,
+        });
+
+        imported.push({ id: newId, student_code: studentCode, name: `${firstName} ${lastName}` });
       }
     });
 
     tx();
 
-    if (imported.length === 0 && errors.length > 0) {
+    const totalRows = students.length;
+
+    if (imported.length === 0 && errors.length > 0 && duplicates.length === 0) {
       return res.status(400).json({
         success: false,
         error: errors.map(e => `Row ${e.row}: ${e.error}`).join('; '),
+        totalRows,
+        importedCount: 0,
+        duplicateCount: 0,
+        errorCount: errors.length,
+        imported,
+        duplicates,
         errors,
       });
     }
 
+    if (imported.length === 0 && duplicates.length > 0) {
+      return res.status(409).json({
+        success: false,
+        error: `No students imported: ${duplicates.length} duplicate(s) skipped${errors.length > 0 ? `, ${errors.length} invalid row(s)` : ''}.`,
+        totalRows,
+        importedCount: 0,
+        duplicateCount: duplicates.length,
+        errorCount: errors.length,
+        imported,
+        duplicates,
+        errors,
+      });
+    }
+
+    let message = `Imported ${imported.length} of ${totalRows} student(s).`;
+    if (duplicates.length > 0) message += ` ${duplicates.length} duplicate(s) skipped.`;
+    if (errors.length > 0) message += ` ${errors.length} invalid row(s) skipped.`;
+
     res.status(201).json({
       success: true,
-      message: `Imported ${imported.length} student(s). ${errors.length > 0 ? `${errors.length} skipped.` : ''}`,
+      message,
+      totalRows,
       importedCount: imported.length,
+      duplicateCount: duplicates.length,
+      errorCount: errors.length,
       imported,
+      duplicates,
       errors,
     });
   } catch (err) {
