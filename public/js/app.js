@@ -11,7 +11,7 @@ const app = {
   theme: localStorage.getItem('theme') || 'light',
   tenantSubdomain: null,
   tenantAcademy: null,
-  studentFilters: { page: 1, limit: 15, search: '', branch_id: '', batch_id: '', status: '' },
+  studentFilters: { page: 1, limit: 15, search: '', branch_id: '', batch_id: '', status: 'active' },
   batchFilters: { page: 1, limit: 15, search: '', branch_id: '', sport_id: '', day: '', status: '' },
   coachFilters: { page: 1, limit: 15, search: '', branch_id: '', sport_id: '', status: '' },
   feesFilters: { page: 1, limit: 15, search: '', status: '', branch_id: '', batch_id: '', overdue_only: false },
@@ -7629,10 +7629,10 @@ const app = {
           </div>
           <div class="filter-group" style="min-width: 130px;">
             <select id="student-status-filter" class="filter-select" onchange="app.applyStudentFilters()">
-              <option value="" ${!this.studentFilters.status ? 'selected' : ''}>All Statuses</option>
               <option value="active" ${this.studentFilters.status === 'active' ? 'selected' : ''}>Active</option>
-              <option value="inactive" ${this.studentFilters.status === 'inactive' ? 'selected' : ''}>Inactive</option>
+              <option value="inactive" ${this.studentFilters.status === 'inactive' ? 'selected' : ''}>Archived / Inactive</option>
               <option value="suspended" ${this.studentFilters.status === 'suspended' ? 'selected' : ''}>Suspended</option>
+              <option value="" ${this.studentFilters.status === '' ? 'selected' : ''}>All Statuses</option>
             </select>
           </div>
           <div style="display: flex; gap: 8px;">
@@ -7844,7 +7844,7 @@ const app = {
   },
 
   resetStudentFilters() {
-    this.studentFilters = { page: 1, limit: this.studentFilters.limit || 15, search: '', branch_id: '', batch_id: '', status: '' };
+    this.studentFilters = { page: 1, limit: this.studentFilters.limit || 15, search: '', branch_id: '', batch_id: '', status: 'active' };
     this.renderStudents();
   },
 
@@ -10368,19 +10368,26 @@ const app = {
         body: { students: this._pendingImportStudents },
       });
 
+      const duplicates = res.duplicates || [];
+      const errors = res.errors || [];
+      const hasDuplicates = duplicates.length > 0;
+      const hasErrors = errors.length > 0;
+
       if (res.success && res.importedCount > 0) {
         let msg = `Successfully imported ${res.importedCount} student(s)!`;
-        if (res.errors && res.errors.length > 0) {
-          msg += ` (${res.errors.length} skipped)`;
-        }
-        this.showToast(msg, 'success');
+        if (hasDuplicates) msg += ` ${duplicates.length} duplicate(s) skipped.`;
+        if (hasErrors) msg += ` ${errors.length} invalid row(s) skipped.`;
+        this.showToast(msg, hasDuplicates || hasErrors ? 'warning' : 'success');
         this.closeModal();
         this.renderStudents();
+        if (hasDuplicates || hasErrors) {
+          setTimeout(() => this.showStudentImportSummaryModal(res), 300);
+        }
+      } else if (hasDuplicates || hasErrors) {
+        this.closeModal();
+        setTimeout(() => this.showStudentImportSummaryModal(res), 300);
       } else {
-        const errorDetail = res.errors && res.errors.length > 0
-          ? res.errors.map(e => `Row ${e.row}: ${e.error}`).join('\n')
-          : (res.error || 'Unknown error');
-        this.showToast('Import failed: ' + errorDetail, 'danger');
+        this.showToast('Import failed: ' + (res.error || 'Unknown error'), 'danger');
         if (submitBtn) {
           submitBtn.disabled = false;
           submitBtn.innerHTML = `<i class="fa-solid fa-upload"></i> Try Again`;
@@ -10393,6 +10400,105 @@ const app = {
         submitBtn.innerHTML = `<i class="fa-solid fa-upload"></i> Try Again`;
       }
     }
+  },
+
+  showStudentImportSummaryModal(res) {
+    const totalRows = res.totalRows ?? ((res.importedCount || 0) + (res.duplicateCount || 0) + (res.errorCount || 0));
+    const importedCount = res.importedCount || 0;
+    const duplicates = res.duplicates || [];
+    const errors = res.errors || [];
+
+    const dupRowsHtml = duplicates.map(d => `
+      <tr>
+        <td style="font-weight: 600; text-align: center;">Row ${d.row}</td>
+        <td><strong>${this.escapeHtml(d.name || '-')}</strong></td>
+        <td style="text-align: center;">
+          ${d.existingId ? `
+            <a href="javascript:void(0)" onclick="app.closeModal(); app.showStudentDetailsModal(${d.existingId})" style="color: var(--primary); font-weight: 600;">
+              ID #${d.existingId}
+            </a>
+            ${d.existingCode ? `<div style="font-size: 10px; color: var(--text-muted);">${this.escapeHtml(d.existingCode)}</div>` : ''}
+          ` : '-'}
+        </td>
+        <td style="font-size: 12px;">${this.escapeHtml(d.reason || 'Duplicate student')}</td>
+      </tr>
+    `).join('');
+
+    const errorRowsHtml = errors.map(e => `
+      <tr>
+        <td style="font-weight: 600; text-align: center;">Row ${e.row}</td>
+        <td style="font-size: 12px; color: #ef4444;">${this.escapeHtml(e.error)}</td>
+      </tr>
+    `).join('');
+
+    this.openModal('Student Import Summary', `
+      <div>
+        <div style="display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-bottom: 16px;">
+          <div style="background: var(--bg-main); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 10px; text-align: center;">
+            <div style="font-size: 11px; color: var(--text-muted);">Total Rows</div>
+            <div style="font-size: 18px; font-weight: 700;">${totalRows}</div>
+          </div>
+          <div style="background: rgba(16, 185, 129, 0.08); border: 1px solid rgba(16, 185, 129, 0.3); border-radius: var(--radius-sm); padding: 10px; text-align: center;">
+            <div style="font-size: 11px; color: #10b981;">Imported</div>
+            <div style="font-size: 18px; font-weight: 700; color: #10b981;">${importedCount}</div>
+          </div>
+          <div style="background: rgba(245, 158, 11, 0.08); border: 1px solid rgba(245, 158, 11, 0.3); border-radius: var(--radius-sm); padding: 10px; text-align: center;">
+            <div style="font-size: 11px; color: #f59e0b;">Duplicates Skipped</div>
+            <div style="font-size: 18px; font-weight: 700; color: #f59e0b;">${duplicates.length}</div>
+          </div>
+          <div style="background: rgba(239, 68, 68, 0.08); border: 1px solid rgba(239, 68, 68, 0.3); border-radius: var(--radius-sm); padding: 10px; text-align: center;">
+            <div style="font-size: 11px; color: #ef4444;">Invalid Rows</div>
+            <div style="font-size: 18px; font-weight: 700; color: #ef4444;">${errors.length}</div>
+          </div>
+        </div>
+
+        ${duplicates.length > 0 ? `
+          <div style="margin-bottom: 16px;">
+            <h4 style="font-size: 13px; font-weight: 600; color: #f59e0b; margin: 0 0 8px 0;">
+              <i class="fa-solid fa-clone"></i> Duplicate Students Skipped (${duplicates.length})
+            </h4>
+            <div class="table-responsive" style="max-height: 220px; overflow-y: auto; border: 1px solid var(--border); border-radius: var(--radius-sm);">
+              <table class="custom-table" style="font-size: 12px; margin: 0;">
+                <thead>
+                  <tr>
+                    <th style="width: 75px;">Row #</th>
+                    <th>Student Name</th>
+                    <th style="width: 120px;">Existing ID</th>
+                    <th>Duplicate Details</th>
+                  </tr>
+                </thead>
+                <tbody>${dupRowsHtml}</tbody>
+              </table>
+            </div>
+          </div>
+        ` : ''}
+
+        ${errors.length > 0 ? `
+          <div style="margin-bottom: 16px;">
+            <h4 style="font-size: 13px; font-weight: 600; color: #ef4444; margin: 0 0 8px 0;">
+              <i class="fa-solid fa-circle-exclamation"></i> Invalid Rows (${errors.length})
+            </h4>
+            <div class="table-responsive" style="max-height: 180px; overflow-y: auto; border: 1px solid var(--border); border-radius: var(--radius-sm);">
+              <table class="custom-table" style="font-size: 12px; margin: 0;">
+                <thead>
+                  <tr>
+                    <th style="width: 75px;">Row #</th>
+                    <th>Validation Error</th>
+                  </tr>
+                </thead>
+                <tbody>${errorRowsHtml}</tbody>
+              </table>
+            </div>
+          </div>
+        ` : ''}
+
+        <div style="display: flex; justify-content: flex-end; margin-top: 16px;">
+          <button type="button" class="btn btn-primary" onclick="app.closeModal()">
+            <i class="fa-solid fa-check"></i> Close
+          </button>
+        </div>
+      </div>
+    `);
   },
 
   // ==========================================
